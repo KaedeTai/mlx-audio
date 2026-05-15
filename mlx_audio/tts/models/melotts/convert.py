@@ -21,7 +21,14 @@ def is_conv_transpose_key(key):
     return bool(re.search(r"dec\.ups\.\d+\.weight", key))
 
 
-def convert_melotts(output_dir: str, model_repo: str = "myshell-ai/MeloTTS-English"):
+def convert_melotts(
+    output_dir: str,
+    model_repo: str = "myshell-ai/MeloTTS-English",
+    include_english_bert: bool = True,
+    include_chinese_bert: bool = False,
+    english_bert_model: str = "bert-base-uncased",
+    chinese_bert_model: str = "hfl/chinese-roberta-wwm-ext-large",
+):
     import torch
     from huggingface_hub import hf_hub_download
 
@@ -118,44 +125,96 @@ def convert_melotts(output_dir: str, model_repo: str = "myshell-ai/MeloTTS-Engli
     save_safetensors(sanitized, str(output_path / "model.safetensors"))
     print(f"Saved {len(sanitized)} weight tensors to model.safetensors")
 
-    print("\nConverting BERT (bert-base-uncased)...")
-    convert_bert(output_path)
+    if include_english_bert:
+        print(f"\nConverting English BERT ({english_bert_model})...")
+        convert_bert(
+            output_path,
+            model_id=english_bert_model,
+            output_filename="bert_weights.npz",
+            save_config_as=None,
+        )
+
+    if include_chinese_bert:
+        print(f"\nConverting Chinese BERT ({chinese_bert_model})...")
+        convert_bert(
+            output_path,
+            model_id=chinese_bert_model,
+            output_filename="chinese_bert_weights.npz",
+            save_config_as="chinese_bert_config.json",
+        )
 
     print(f"\nDone! Model saved to {output_path}")
     print(f"To use: mlx_audio.tts.utils.load('{output_path}')")
 
 
-def convert_bert(output_path: Path):
-    """Convert bert-base-uncased to MLX format."""
-    from transformers import AutoModel
+def _bert_remap_key(k: str) -> str:
+    """PT BERT/RoBERTa state_dict key -> MLX MeloTTS BERT key."""
+    # AutoModelForMaskedLM wraps the encoder under `bert.`; strip if present.
+    if k.startswith("bert."):
+        k = k[len("bert.") :]
+    # AutoModel from a RoBERTa-named checkpoint that's actually BERT-arch
+    # may have `roberta.` prefix. Same treatment.
+    if k.startswith("roberta."):
+        k = k[len("roberta.") :]
+    k = k.replace(".layer.", ".layers.")
+    k = k.replace(".self.key.", ".key_proj.")
+    k = k.replace(".self.query.", ".query_proj.")
+    k = k.replace(".self.value.", ".value_proj.")
+    k = k.replace(".attention.output.dense.", ".attention.out_proj.")
+    k = k.replace(".attention.output.LayerNorm.", ".ln1.")
+    k = k.replace(".output.LayerNorm.", ".ln2.")
+    k = k.replace(".intermediate.dense.", ".linear1.")
+    k = k.replace(".output.dense.", ".linear2.")
+    k = k.replace("embeddings.LayerNorm.", "embeddings.norm.")
+    k = k.replace("pooler.dense.", "pooler.")
+    return k
 
-    print("Loading bert-base-uncased...")
-    bert = AutoModel.from_pretrained("bert-base-uncased")
+
+def convert_bert(
+    output_path: Path,
+    model_id: str = "bert-base-uncased",
+    output_filename: str = "bert_weights.npz",
+    save_config_as: str | None = None,
+):
+    """Convert a BERT/RoBERTa encoder to MLX format.
+
+    `save_config_as` (if given) writes a small JSON with the BertConfig fields
+    needed for MLX-side construction (used for the 1024-dim Chinese BERT).
+    """
+    from transformers import AutoConfig, AutoModel
+
+    print(f"Loading {model_id}...")
+    bert = AutoModel.from_pretrained(model_id)
     state = bert.state_dict()
-
-    def remap_key(k):
-        k = k.replace(".layer.", ".layers.")
-        k = k.replace(".self.key.", ".key_proj.")
-        k = k.replace(".self.query.", ".query_proj.")
-        k = k.replace(".self.value.", ".value_proj.")
-        k = k.replace(".attention.output.dense.", ".attention.out_proj.")
-        k = k.replace(".attention.output.LayerNorm.", ".ln1.")
-        k = k.replace(".output.LayerNorm.", ".ln2.")
-        k = k.replace(".intermediate.dense.", ".linear1.")
-        k = k.replace(".output.dense.", ".linear2.")
-        k = k.replace("embeddings.LayerNorm.", "embeddings.norm.")
-        k = k.replace("pooler.dense.", "pooler.")
-        return k
 
     bert_weights = {}
     for key, value in state.items():
         if "position_ids" in key:
             continue
-        new_key = remap_key(key)
+        new_key = _bert_remap_key(key)
         bert_weights[new_key] = value.numpy()
 
-    np.savez(str(output_path / "bert_weights.npz"), **bert_weights)
-    print(f"Saved {len(bert_weights)} BERT weight tensors to bert_weights.npz")
+    np.savez(str(output_path / output_filename), **bert_weights)
+    print(
+        f"Saved {len(bert_weights)} BERT weight tensors to {output_filename}"
+    )
+
+    if save_config_as is not None:
+        cfg = AutoConfig.from_pretrained(model_id)
+        meta = {
+            "model_id": model_id,
+            "vocab_size": cfg.vocab_size,
+            "hidden_size": cfg.hidden_size,
+            "num_hidden_layers": cfg.num_hidden_layers,
+            "num_attention_heads": cfg.num_attention_heads,
+            "intermediate_size": cfg.intermediate_size,
+            "max_position_embeddings": cfg.max_position_embeddings,
+            "type_vocab_size": cfg.type_vocab_size,
+            "layer_norm_eps": getattr(cfg, "layer_norm_eps", 1e-12),
+        }
+        with open(output_path / save_config_as, "w") as f:
+            json.dump(meta, f, indent=2)
+        print(f"Saved BERT config to {save_config_as}")
 
 
 if __name__ == "__main__":
@@ -164,13 +223,49 @@ if __name__ == "__main__":
         "--model",
         type=str,
         default="myshell-ai/MeloTTS-English",
-        help="HuggingFace repo ID (e.g. myshell-ai/MeloTTS-English-v3)",
+        help="HuggingFace repo ID (e.g. myshell-ai/MeloTTS-Chinese)",
     )
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="mlx-melotts-english",
+        default="mlx-melotts",
         help="Output directory for MLX weights",
     )
+    parser.add_argument(
+        "--english-bert",
+        type=str,
+        default="bert-base-uncased",
+        help="HF repo for the 768-dim BERT (used for English/JA bert slot).",
+    )
+    parser.add_argument(
+        "--chinese-bert",
+        type=str,
+        default="hfl/chinese-roberta-wwm-ext-large",
+        help="HF repo for the 1024-dim Chinese BERT.",
+    )
+    parser.add_argument(
+        "--skip-english-bert",
+        action="store_true",
+        help="Don't convert the 768-dim English BERT (bert_weights.npz).",
+    )
+    parser.add_argument(
+        "--with-chinese-bert",
+        action="store_true",
+        help="Also convert the 1024-dim Chinese BERT (chinese_bert_weights.npz).",
+    )
     args = parser.parse_args()
-    convert_melotts(args.output_dir, model_repo=args.model)
+
+    # Sensible defaults: if the MeloTTS repo is Chinese-flavored, include the
+    # Chinese BERT automatically.
+    include_zh = args.with_chinese_bert or (
+        "Chinese" in args.model or "ZH" in args.model.upper()
+    )
+
+    convert_melotts(
+        args.output_dir,
+        model_repo=args.model,
+        include_english_bert=not args.skip_english_bert,
+        include_chinese_bert=include_zh,
+        english_bert_model=args.english_bert,
+        chinese_bert_model=args.chinese_bert,
+    )
