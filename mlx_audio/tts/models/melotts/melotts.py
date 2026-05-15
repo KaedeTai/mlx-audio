@@ -220,33 +220,81 @@ class Model(nn.Module):
         path = path[:, None, :, :]
         return path * mask
 
+    @staticmethod
+    def _normalize_lang_code(lang_code: str) -> str:
+        """Map user-facing lang_code (e.g. 'EN-US', 'zh') to MeloTTS lang.
+
+        Recognized: EN, ZH, ZH_MIX_EN, JP, KR, ES, SP, FR.
+        Defaults to EN.
+        """
+        if not lang_code:
+            return "EN"
+        lc = lang_code.upper()
+        # Strip region suffix (EN-US -> EN, EN-BR -> EN, ZH-CN -> ZH).
+        if "-" in lc and lc not in ("ZH_MIX_EN",):
+            lc = lc.split("-")[0]
+        if lc in ("ZH", "ZH_MIX_EN", "EN", "JP", "KR", "ES", "SP", "FR"):
+            return lc
+        return "EN"
+
     def _prepare_inputs(
         self, text, voice, lang_code, speed, noise_scale, noise_scale_w, sdp_ratio
     ):
         """Text processing and latent z computation (everything before decoding)."""
         from .text import process_text
 
+        norm_lang = self._normalize_lang_code(lang_code)
+
         spk2id = self.config.spk2id
         if voice and voice in spk2id:
             sid = spk2id[voice]
         elif lang_code in spk2id:
             sid = spk2id[lang_code]
+        elif norm_lang in spk2id:
+            sid = spk2id[norm_lang]
         else:
             sid = spk2id.get("EN-Default", 0)
 
+        # Decide which BERT to use as the text feature extractor.
+        # The MeloTTS encoder takes BOTH a 1024-dim slot (`bert`) AND a 768-dim
+        # slot (`ja_bert`). For Chinese, the 1024-dim Chinese RoBERTa feeds
+        # `bert` and the 768-dim slot is zero. For English (and as a fallback
+        # for JA/KR/etc.), the 768-dim English BERT feeds `ja_bert` and the
+        # 1024-dim slot is zero.
+        if norm_lang in ("ZH", "ZH_MIX_EN") and hasattr(self, "chinese_bert"):
+            bert_for_text = self.chinese_bert
+            bert_tokenizer_id = getattr(
+                self, "chinese_bert_model_id", "hfl/chinese-roberta-wwm-ext-large"
+            )
+            feature_dim = 1024
+        else:
+            bert_for_text = self.bert if hasattr(self, "bert") else None
+            bert_tokenizer_id = "bert-base-uncased"
+            feature_dim = 768
+
         result = process_text(
             text,
-            bert_model=self.bert if hasattr(self, "bert") else None,
-            language="EN",
+            bert_model=bert_for_text,
+            language=norm_lang,
             add_blank=self.config.add_blank,
+            bert_tokenizer_id=bert_tokenizer_id,
+            bert_feature_dim=feature_dim,
         )
 
         phone_ids = mx.array([result["phone_ids"]])
         tone_ids = mx.array([result["tone_ids"]])
         lang_ids = mx.array([result["lang_ids"]])
         n_phones = len(result["phone_ids"])
-        bert_zeros = mx.zeros((1, 1024, n_phones))
-        ja_bert_features = mx.expand_dims(result["bert_features"], 0)
+
+        if norm_lang in ("ZH", "ZH_MIX_EN"):
+            # 1024-dim Chinese BERT goes into `bert`; ja_bert is zeros.
+            bert_features = mx.expand_dims(result["bert_features"], 0)
+            ja_bert_features = mx.zeros((1, 768, n_phones))
+        else:
+            # 768-dim English BERT goes into `ja_bert`; bert is zeros.
+            bert_features = mx.zeros((1, 1024, n_phones))
+            ja_bert_features = mx.expand_dims(result["bert_features"], 0)
+
         x_lengths = mx.array([n_phones])
         sid_tensor = mx.array([sid])
 
@@ -257,7 +305,7 @@ class Model(nn.Module):
             x_lengths,
             tone_ids,
             lang_ids,
-            bert_zeros,
+            bert_features,
             ja_bert=ja_bert_features,
             g=g,
         )
@@ -441,9 +489,16 @@ class Model(nn.Module):
 
     @classmethod
     def post_load_hook(cls, model, model_path):
-        """Load BERT model and symbols after main weights are loaded."""
+        """Load BERT model(s) and symbols after main weights are loaded.
+
+        Always tries to load the 768-dim English/JA BERT from
+        `bert_weights.npz` and (when present) the 1024-dim Chinese BERT from
+        `chinese_bert_weights.npz` plus `chinese_bert_config.json`.
+        """
         import json
         from pathlib import Path
+
+        import numpy as np
 
         model_path = Path(model_path)
         config_path = model_path / "config.json"
@@ -455,17 +510,36 @@ class Model(nn.Module):
 
                 load_symbols_from_config(config_data["symbols"])
 
+        def _load_bert(weights_path: Path, cfg: BertConfig) -> BertModel:
+            bert = BertModel(cfg)
+            weights = dict(np.load(str(weights_path)))
+            weights = {k: mx.array(v) for k, v in weights.items()}
+            weights = bert.sanitize(weights)
+            bert.load_weights(list(weights.items()))
+            return bert
+
         bert_weights_path = model_path / "bert_weights.npz"
-        if not bert_weights_path.exists():
-            return model
+        if bert_weights_path.exists():
+            model.bert = _load_bert(bert_weights_path, BertConfig())
 
-        import numpy as np
+        zh_weights_path = model_path / "chinese_bert_weights.npz"
+        zh_config_path = model_path / "chinese_bert_config.json"
+        if zh_weights_path.exists() and zh_config_path.exists():
+            with open(zh_config_path) as f:
+                zh_meta = json.load(f)
+            zh_cfg = BertConfig(
+                vocab_size=zh_meta["vocab_size"],
+                hidden_size=zh_meta["hidden_size"],
+                num_hidden_layers=zh_meta["num_hidden_layers"],
+                num_attention_heads=zh_meta["num_attention_heads"],
+                intermediate_size=zh_meta["intermediate_size"],
+                max_position_embeddings=zh_meta["max_position_embeddings"],
+                type_vocab_size=zh_meta["type_vocab_size"],
+                layer_norm_eps=zh_meta.get("layer_norm_eps", 1e-12),
+            )
+            model.chinese_bert = _load_bert(zh_weights_path, zh_cfg)
+            model.chinese_bert_model_id = zh_meta.get(
+                "model_id", "hfl/chinese-roberta-wwm-ext-large"
+            )
 
-        config = BertConfig()
-        bert = BertModel(config)
-        weights = dict(np.load(str(bert_weights_path)))
-        weights = {k: mx.array(v) for k, v in weights.items()}
-        weights = bert.sanitize(weights)
-        bert.load_weights(list(weights.items()))
-        model.bert = bert
         return model

@@ -290,16 +290,15 @@ def text_normalize(text: str) -> str:
 
 _g2p_instance = None
 _eng_dict = None
-_tokenizer = None
+_tokenizer_cache: dict = {}
 
 
-def _get_tokenizer():
-    global _tokenizer
-    if _tokenizer is None:
+def _get_tokenizer(model_id: str = "bert-base-uncased"):
+    if model_id not in _tokenizer_cache:
         from transformers import AutoTokenizer
 
-        _tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
-    return _tokenizer
+        _tokenizer_cache[model_id] = AutoTokenizer.from_pretrained(model_id)
+    return _tokenizer_cache[model_id]
 
 
 def _get_g2p():
@@ -441,9 +440,10 @@ def get_bert_features(
     word2ph: List[int],
     bert_model,
     add_blank: bool = True,
+    tokenizer_id: str = "bert-base-uncased",
 ) -> mx.array:
-    """Extract phone-level BERT features. Returns (768, num_phones)."""
-    tokenizer = _get_tokenizer()
+    """Extract phone-level BERT features. Returns (hidden_size, num_phones)."""
+    tokenizer = _get_tokenizer(tokenizer_id)
 
     inputs = tokenizer(text, return_tensors="np")
     input_ids = mx.array(inputs["input_ids"])
@@ -475,15 +475,40 @@ def get_bert_features(
     return phone_features.T
 
 
+def _run_g2p(text: str, language: str):
+    """Return (norm_text, phones, tones, word2ph) for the given language."""
+    if language in ("ZH", "ZH_MIX_EN"):
+        # ZH_MIX_EN currently routes through the Chinese-only G2P (ASCII is
+        # stripped). Full mixed support lives in chinese_mix.py upstream and
+        # is a planned follow-up.
+        from . import zh_g2p
+
+        norm_text = zh_g2p.text_normalize(text)
+        phones, tones, word2ph = zh_g2p.g2p(norm_text)
+        return norm_text, phones, tones, word2ph
+
+    # Default: English path.
+    norm_text = text_normalize(text)
+    phones, tones, word2ph = g2p(norm_text)
+    return norm_text, phones, tones, word2ph
+
+
 def process_text(
     text: str,
     bert_model=None,
     language: str = "EN",
     add_blank: bool = True,
+    bert_tokenizer_id: str = "bert-base-uncased",
+    bert_feature_dim: int = 768,
 ) -> dict:
-    """Full text processing pipeline: text -> phone IDs + BERT features."""
-    norm_text = text_normalize(text)
-    phones, tones, word2ph = g2p(norm_text)
+    """Full text processing pipeline: text -> phone IDs + BERT features.
+
+    `bert_tokenizer_id` controls which HF tokenizer to use for the BERT input
+    (needed for the Chinese path; defaults to bert-base-uncased for English).
+    `bert_feature_dim` is the BERT hidden size — used to size the zero
+    placeholder when no BERT model is provided.
+    """
+    norm_text, phones, tones, word2ph = _run_g2p(text, language)
 
     if add_blank:
         phones_with_blank = [pad]
@@ -498,7 +523,11 @@ def process_text(
 
     if bert_model is not None:
         bert_features = get_bert_features(
-            norm_text, word2ph, bert_model, add_blank=add_blank
+            norm_text,
+            word2ph,
+            bert_model,
+            add_blank=add_blank,
+            tokenizer_id=bert_tokenizer_id,
         )
         n_phones = len(phone_ids)
         if bert_features.shape[1] < n_phones:
@@ -507,7 +536,7 @@ def process_text(
         elif bert_features.shape[1] > n_phones:
             bert_features = bert_features[:, :n_phones]
     else:
-        bert_features = mx.zeros((768, len(phone_ids)))
+        bert_features = mx.zeros((bert_feature_dim, len(phone_ids)))
 
     return {
         "phone_ids": phone_ids,
